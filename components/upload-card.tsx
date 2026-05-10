@@ -19,8 +19,14 @@ import {
 import { FLOWER_IMAGE_SRC } from "@/components/floral-decoration"
 
 function isImageOrVideo(file: File) {
-  if (file.type.startsWith("image/") || file.type.startsWith("video/")) return true
-  if (!file.type) {
+  const t = file.type
+  if (t.startsWith("image/") || t.startsWith("video/")) return true
+  if (t === "application/octet-stream") {
+    return /\.(jpe?g|png|gif|webp|heic|heif|bmp|mp4|mov|webm|m4v|avi|mkv)$/i.test(
+      file.name,
+    )
+  }
+  if (!t) {
     return /\.(jpe?g|png|gif|webp|heic|heif|bmp|tiff?|mp4|mov|webm|m4v|avi|mkv)$/i.test(
       file.name,
     )
@@ -37,19 +43,24 @@ export function UploadCard() {
 
   const openFilePicker = () => fileInputRef.current?.click()
 
-  function queueFilesForConfirm(files: File[]) {
+  function queueFilesForConfirm(files: File[], opts?: { strictMedia?: boolean }) {
+    const strict = opts?.strictMedia ?? false
     const media = files.filter(isImageOrVideo)
-    if (!media.length) return
-    setPendingFiles(media)
+    // From the file picker, `accept` already limits types; some mobile OSes omit MIME — keep all.
+    const next = media.length > 0 ? media : strict ? [] : files
+    if (!next.length) return
+    setPendingFiles(next)
     setConfirmOpen(true)
     setAckMessage(null)
   }
 
   function handleFileInputChange(e: React.ChangeEvent<HTMLInputElement>) {
-    const list = e.target.files
-    e.target.value = ""
+    const input = e.target
+    const list = input.files
     if (!list?.length) return
-    queueFilesForConfirm(Array.from(list))
+    const files = Array.from(list)
+    input.value = ""
+    queueFilesForConfirm(files, { strictMedia: false })
   }
 
   function handleDrop(e: React.DragEvent) {
@@ -57,7 +68,7 @@ export function UploadCard() {
     setIsDragging(false)
     const list = e.dataTransfer.files
     if (!list?.length) return
-    queueFilesForConfirm(Array.from(list))
+    queueFilesForConfirm(Array.from(list), { strictMedia: true })
   }
 
   function handleConfirmUpload() {
