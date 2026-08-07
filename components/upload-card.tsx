@@ -3,9 +3,17 @@
 import { useState, useRef } from "react"
 import { motion } from "framer-motion"
 import Image from "next/image"
-import { Upload, Image as ImageIcon, Video } from "lucide-react"
+import {
+  Upload,
+  Image as ImageIcon,
+  Video,
+  Loader2,
+  CheckCircle2,
+  XCircle,
+} from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
+import { Progress } from "@/components/ui/progress"
 import {
   AlertDialog,
   AlertDialogAction,
@@ -34,11 +42,111 @@ function isImageOrVideo(file: File) {
   return false
 }
 
+type PresignUpload = {
+  key: string
+  uploadUrl: string
+  contentType: string
+  publicUrl: string | null
+}
+
+function putFileWithProgress(
+  file: File,
+  uploadUrl: string,
+  contentType: string,
+  onProgress: (loaded: number) => void,
+) {
+  return new Promise<void>((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open("PUT", uploadUrl)
+    xhr.setRequestHeader("Content-Type", contentType)
+
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) {
+        onProgress(event.loaded)
+      }
+    }
+
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onProgress(file.size)
+        resolve()
+      } else {
+        reject(new Error(`Failed to upload ${file.name}.`))
+      }
+    }
+
+    xhr.onerror = () => reject(new Error(`Network error uploading ${file.name}.`))
+    xhr.onabort = () => reject(new Error(`Upload cancelled for ${file.name}.`))
+
+    xhr.send(file)
+  })
+}
+
+async function uploadFilesToR2(
+  files: File[],
+  onProgress: (percent: number) => void,
+) {
+  const totalBytes = files.reduce((sum, file) => sum + file.size, 0)
+  const loadedByFile = files.map(() => 0)
+
+  const report = () => {
+    if (totalBytes <= 0) {
+      onProgress(100)
+      return
+    }
+    const loaded = loadedByFile.reduce((sum, n) => sum + n, 0)
+    onProgress(Math.min(100, Math.round((loaded / totalBytes) * 100)))
+  }
+
+  onProgress(0)
+
+  const presignRes = await fetch("/api/upload", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      files: files.map((file) => ({
+        name: file.name,
+        type: file.type || "application/octet-stream",
+        size: file.size,
+      })),
+    }),
+  })
+
+  const presignBody = (await presignRes.json()) as {
+    uploads?: PresignUpload[]
+    error?: string
+  }
+
+  if (!presignRes.ok || !presignBody.uploads) {
+    throw new Error(presignBody.error || "Could not start upload.")
+  }
+
+  if (presignBody.uploads.length !== files.length) {
+    throw new Error("Upload preparation mismatch.")
+  }
+
+  // Sequential uploads keep progress smooth and avoid saturating mobile networks
+  for (let index = 0; index < files.length; index++) {
+    const file = files[index]
+    const { uploadUrl, contentType } = presignBody.uploads[index]
+    await putFileWithProgress(file, uploadUrl, contentType, (loaded) => {
+      loadedByFile[index] = loaded
+      report()
+    })
+  }
+
+  onProgress(100)
+  return presignBody.uploads
+}
+
 export function UploadCard() {
   const [isDragging, setIsDragging] = useState(false)
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [pendingFiles, setPendingFiles] = useState<File[]>([])
-  const [ackMessage, setAckMessage] = useState<string | null>(null)
+  const [status, setStatus] = useState<"idle" | "success" | "error">("idle")
+  const [statusMessage, setStatusMessage] = useState<string | null>(null)
+  const [isUploading, setIsUploading] = useState(false)
+  const [uploadPercent, setUploadPercent] = useState(0)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   const openFilePicker = () => fileInputRef.current?.click()
@@ -46,12 +154,13 @@ export function UploadCard() {
   function queueFilesForConfirm(files: File[], opts?: { strictMedia?: boolean }) {
     const strict = opts?.strictMedia ?? false
     const media = files.filter(isImageOrVideo)
-    // From the file picker, `accept` already limits types; some mobile OSes omit MIME — keep all.
     const next = media.length > 0 ? media : strict ? [] : files
     if (!next.length) return
     setPendingFiles(next)
     setConfirmOpen(true)
-    setAckMessage(null)
+    setStatus("idle")
+    setStatusMessage(null)
+    setUploadPercent(0)
   }
 
   function handleFileInputChange(e: React.ChangeEvent<HTMLInputElement>) {
@@ -71,13 +180,36 @@ export function UploadCard() {
     queueFilesForConfirm(Array.from(list), { strictMedia: true })
   }
 
-  function handleConfirmUpload() {
+  async function handleConfirmUpload() {
     const chosen = pendingFiles.slice()
-    if (chosen.length) {
-      setAckMessage(
-        `Thank you — ${chosen.length} file${chosen.length === 1 ? "" : "s"} ready to upload.`,
+    if (!chosen.length || isUploading) return
+
+    setIsUploading(true)
+    setStatus("idle")
+    setStatusMessage(null)
+    setUploadPercent(0)
+
+    try {
+      await uploadFilesToR2(chosen, setUploadPercent)
+      const count = chosen.length
+      setStatus("success")
+      setStatusMessage(
+        count === 1
+          ? "Success — your file was uploaded."
+          : `Success — all ${count} files were uploaded.`,
       )
-      // Hook for real upload: FormData / API here using `chosen`
+      setPendingFiles([])
+      setConfirmOpen(false)
+    } catch (error) {
+      const message =
+        error instanceof Error
+          ? error.message
+          : "Upload failed. Please try again."
+      setStatus("error")
+      setStatusMessage(`Failed — ${message}`)
+      setConfirmOpen(false)
+    } finally {
+      setIsUploading(false)
     }
   }
 
@@ -107,6 +239,7 @@ export function UploadCard() {
                 ? "border-primary/80 bg-white/10 scale-[1.02]" 
                 : "border-white/25 hover:border-white/45 hover:bg-white/[0.06]"
               }
+              ${isUploading ? "pointer-events-none opacity-60" : ""}
             `}
             onDragEnter={() => setIsDragging(true)}
             onDragLeave={() => setIsDragging(false)}
@@ -153,17 +286,39 @@ export function UploadCard() {
               type="file"
               accept="image/*,video/*"
               multiple
+              disabled={isUploading}
               className="absolute inset-0 w-full h-full cursor-pointer opacity-0"
               onChange={handleFileInputChange}
             />
           </motion.div>
-          
-          {ackMessage ? (
+
+          {isUploading ? (
+            <div className="mt-6 space-y-2" role="status" aria-live="polite">
+              <div className="flex items-center justify-between gap-3 text-sm text-foreground/90">
+                <span className="font-serif">Uploading…</span>
+                <span className="tabular-nums font-medium">{uploadPercent}%</span>
+              </div>
+              <Progress value={uploadPercent} className="h-2.5 bg-white/15" />
+            </div>
+          ) : null}
+
+          {status === "success" && statusMessage ? (
             <p
-              className="mt-6 text-center font-serif text-sm text-foreground/90"
+              className="mt-6 flex items-center justify-center gap-2 text-center font-serif text-sm text-emerald-200"
               role="status"
             >
-              {ackMessage}
+              <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden />
+              {statusMessage}
+            </p>
+          ) : null}
+
+          {status === "error" && statusMessage ? (
+            <p
+              className="mt-6 flex items-center justify-center gap-2 text-center font-serif text-sm text-red-200"
+              role="alert"
+            >
+              <XCircle className="h-4 w-4 shrink-0" aria-hidden />
+              {statusMessage}
             </p>
           ) : null}
 
@@ -176,10 +331,20 @@ export function UploadCard() {
                 type="button"
                 size="lg"
                 onClick={openFilePicker}
+                disabled={isUploading}
                 className="bg-primary hover:bg-primary/92 text-primary-foreground px-8 py-6 text-sm font-semibold shadow-lg shadow-black/15 hover:shadow-xl transition-shadow tracking-[0.15em] uppercase"
               >
-                <Upload className="w-5 h-5 mr-2" />
-                Choose files
+                {isUploading ? (
+                  <>
+                    <Loader2 className="w-5 h-5 mr-2 animate-spin" />
+                    {uploadPercent}%
+                  </>
+                ) : (
+                  <>
+                    <Upload className="w-5 h-5 mr-2" />
+                    Choose files
+                  </>
+                )}
               </Button>
             </motion.div>
             
@@ -196,6 +361,7 @@ export function UploadCard() {
       <AlertDialog
         open={confirmOpen}
         onOpenChange={(open) => {
+          if (isUploading) return
           setConfirmOpen(open)
           if (!open) setPendingFiles([])
         }}
@@ -203,35 +369,62 @@ export function UploadCard() {
         <AlertDialogContent className="border-white/20 bg-[#3f5035] text-foreground sm:max-w-md">
           <AlertDialogHeader>
             <AlertDialogTitle className="font-serif text-xl font-semibold text-foreground">
-              Upload these files?
+              {isUploading ? "Uploading…" : "Upload these files?"}
             </AlertDialogTitle>
             <AlertDialogDescription className="text-foreground/80">
-              Please confirm you want to upload the following{" "}
-              {pendingFiles.length === 1 ? "file" : "files"}.
+              {isUploading
+                ? "Please keep this window open until the upload finishes."
+                : `Please confirm you want to upload the following ${
+                    pendingFiles.length === 1 ? "file" : "files"
+                  }.`}
             </AlertDialogDescription>
-            <ul
-              className="max-h-48 divide-y divide-white/10 overflow-y-auto rounded-md border border-white/15 bg-black/15 px-3 py-1 text-left text-sm text-foreground/95"
-              aria-label="Selected file names"
-            >
-              {pendingFiles.map((file) => (
-                <li
-                  key={`${file.name}-${file.size}-${file.lastModified}`}
-                  className="truncate py-2.5 font-mono text-[0.8125rem]"
-                >
-                  {file.name}
-                </li>
-              ))}
-            </ul>
+            {!isUploading ? (
+              <ul
+                className="max-h-48 divide-y divide-white/10 overflow-y-auto rounded-md border border-white/15 bg-black/15 px-3 py-1 text-left text-sm text-foreground/95"
+                aria-label="Selected file names"
+              >
+                {pendingFiles.map((file) => (
+                  <li
+                    key={`${file.name}-${file.size}-${file.lastModified}`}
+                    className="truncate py-2.5 font-mono text-[0.8125rem]"
+                  >
+                    {file.name}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <div className="space-y-2 pt-1">
+                <div className="flex items-center justify-between text-sm text-foreground/90">
+                  <span>Progress</span>
+                  <span className="tabular-nums font-medium">{uploadPercent}%</span>
+                </div>
+                <Progress value={uploadPercent} className="h-2.5 bg-white/15" />
+              </div>
+            )}
           </AlertDialogHeader>
           <AlertDialogFooter className="gap-2 sm:gap-2">
-            <AlertDialogCancel className="border-white/25 bg-transparent text-foreground hover:bg-white/10">
+            <AlertDialogCancel
+              disabled={isUploading}
+              className="border-white/25 bg-transparent text-foreground hover:bg-white/10"
+            >
               Cancel
             </AlertDialogCancel>
             <AlertDialogAction
               className="bg-primary text-primary-foreground hover:bg-primary/90"
-              onClick={handleConfirmUpload}
+              disabled={isUploading}
+              onClick={(e) => {
+                e.preventDefault()
+                void handleConfirmUpload()
+              }}
             >
-              Yes, upload
+              {isUploading ? (
+                <>
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  {uploadPercent}%
+                </>
+              ) : (
+                "Yes, upload"
+              )}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
